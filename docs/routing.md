@@ -43,6 +43,21 @@ The columns follow existing request-log retention and never store raw keys or pr
 
 An account's badge (`Active`, `Paused`, `Limited`, …) is its **displayed status**, derived from the durable account state plus current usage. Eligibility is decided **per request**: the selector can skip an `Active` account because of a cooldown, error backoff, a quota threshold or exhaustion, model/plan incompatibility, or because a thread's continuation state is owned by a different account. `Active` therefore does not mean "will serve the next request".
 
+### Keep part of an account’s quota for personal use
+
+In **Accounts**, select an account and choose **Routing and reserves → Edit**. Enter a whole percentage from 0 to 100 for the five-hour window, the weekly window or both. Zero disables that reserve. For example, a 15% weekly reserve stops new requests when the provider reports 85% used. The account stays Active. Warm-up requests also respect these settings.
+
+The panel shows how much quota remains above each reserve. If the chart retains an older reading, the editor warns you when that reading is too old to use. A reserve on an unsupported window blocks new work until you clear the setting or fresh data becomes available. Concurrent requests, delayed reports and replica propagation can allow usage to cross the configured threshold.
+
+| Response | Meaning | Action |
+| --- | --- | --- |
+| 429 `account_usage_limit_reached` | The remaining quota has reached a reserve. | Wait for the next window or edit the reserve. |
+| 503 `account_usage_limit_unavailable` | The protected window has no usable current reading. | Check usage refresh and whether the plan provides that window. |
+
+The panel also shows cooldowns and temporary backoff observed on the replica serving the dashboard. A cooldown blocks selection. After a burst limit, overload or repeated errors, the proxy can prefer other accounts temporarily. Check the model, API key scope and continuation owner for request-specific exclusions.
+
+The same editor accepts a manual **Subscription end date**. Choose **Earliest expiry** or **Latest expiry** in the sort menu. Accounts without a date appear last. Clearing or passing the date has no effect on routing.
+
 ### Soft sticky routing vs hard Codex continuation affinity
 
 These are two different mechanisms:
@@ -94,9 +109,11 @@ Each signal needs at least eight samples on at least three accounts (per model, 
 
 Limit warm-up sends **one small real request** (using the configured warm-up model and prompt) to an opted-in account when one of its quota windows is confirmed to have newly reset, verifying that the account responds. It consumes a small amount of quota. The optional staggered idle mode additionally pre-starts the 5h window of idle opted-in accounts before traffic arrives; the configured cooldown applies to these staggered idle probes, while ordinary reset-confirmed probes fire once per confirmed reset. Accounts opt in individually (`Enable warm-up` in account actions); the last attempt's result, model, and time are shown on the account list entry.
 
+When the provider reports a moving reset for an idle account, the scheduler spreads attempts across a stable cycle. Accounts with only a weekly or monthly window do not occupy five-hour slots. A recorded attempt retains the provider’s actual reset time.
+
 ---
 
-*Specs: [account-routing](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/account-routing) · [frontend-architecture](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/frontend-architecture) · [usage-refresh-policy](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/usage-refresh-policy)*
+[Account routing](https://github.com/Lok3rn3t/codexLB-up/tree/codexLB-up/openspec/specs/account-routing) · [Account controls](https://github.com/Lok3rn3t/codexLB-up/tree/codexLB-up/openspec/specs/frontend-architecture) · [Refresh schedule](https://github.com/Lok3rn3t/codexLB-up/tree/codexLB-up/openspec/specs/usage-refresh-policy) · [Warm-up rules](https://github.com/Lok3rn3t/codexLB-up/tree/codexLB-up/openspec/specs/proxy-warmup)
 
 ## HTTP to WebSocket promotion
 
