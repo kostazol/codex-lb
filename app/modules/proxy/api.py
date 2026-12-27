@@ -299,6 +299,13 @@ from app.modules.proxy.account_cache import get_account_selection_cache
 from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
 from app.modules.proxy.capability_routing import required_capability_metadata_values
 from app.modules.proxy.continuity import resolve_required_account_id
+from app.modules.proxy.desktop_usage import (
+    DesktopQuota,
+    account_window_rows,
+    desktop_usage_response,
+    key_quotas,
+    pool_quotas,
+)
 from app.modules.proxy.downstream_delivery import DeliveryTracedStreamingResponse
 from app.modules.proxy.helpers import _openai_error_param, _parse_openai_error, _rate_limit_details
 from app.modules.proxy.http_bridge_forwarding import (
@@ -343,6 +350,7 @@ from app.modules.proxy.schemas import (
     CodexTruncationPolicy,
     ConsumeRateLimitResetCreditRequest,
     ConsumeRateLimitResetCreditResponse,
+    DesktopUsageResponse,
     FileCreateRequest,
     ModelListItem,
     ModelListResponse,
@@ -386,7 +394,6 @@ from app.modules.rate_limit_reset_credits.api import serialize_reset_credit_rede
 from app.modules.rate_limit_reset_credits.redeem_coordination import RedeemClaimTimeoutError
 from app.modules.rate_limit_reset_credits.store import get_rate_limit_reset_credits_store
 from app.modules.request_logs.repository import RequestLogsRepository
-from app.modules.usage.mappers import usage_history_to_window_row
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
 from app.modules.usage.updater import UsageUpdater
 
@@ -1757,8 +1764,41 @@ async def v1_model_retrieve(
     return await _build_models_response(request, api_key, model_id=model_id)
 
 
+@v1_router.get("/usage/me", response_model=DesktopUsageResponse, response_model_exclude_none=True)
+@v1_router.get(
+    "/usage/me/", response_model=DesktopUsageResponse, response_model_exclude_none=True, include_in_schema=False
+)
+async def current_key_spend(
+    response: Response,
+    api_key: ApiKeyData = Security(validate_usage_api_key),
+    display: Literal["percent"] | None = None,
+) -> DesktopUsageResponse | JSONResponse:
+    async with get_background_session() as session:
+        repo = ApiKeysRepository(session)
+        usage = await ApiKeysService(repo).get_key_usage_summary_for_self(api_key.id)
+        if usage is None:
+            raise ProxyAuthError("Invalid API key")
+        quotas = key_quotas(usage.limits)
+        if (
+            not usage.limits
+            and "account_pool_usage" in _parse_usage_sections(api_key.usage_sections)
+            and not await _hide_upstream_quota_for_api_key_clients(api_key)
+        ):
+            quotas = await pool_quotas(api_key, repo, UsageRepository(session), now=int(REAL_CLOCK.time()))
+
+    headers = {"Cache-Control": "no-store"}
+    if not quotas:
+        return JSONResponse(
+            status_code=404, headers=headers, content=openai_error("usage_unavailable", "No eligible quota reading.")
+        )
+    response.headers.update(headers)
+    selected = min(quotas, key=DesktopQuota.display_order)
+    return desktop_usage_response(selected, percent=display == "percent")
+
+
 @v1_router.get("/usage", response_model=V1UsageResponse)
 async def v1_usage(
+    response: Response,
     api_key: ApiKeyData = Security(validate_usage_api_key),
 ) -> V1UsageResponse | JSONResponse:
     usage_sections = _parse_usage_sections(api_key.usage_sections)
@@ -1787,6 +1827,7 @@ async def v1_usage(
     own_limits = [_to_v1_usage_limit_response(limit) for limit in usage.limits]
     upstream_limits = [] if hide_upstream_limits else _ordered_aggregate_limits(aggregate_limits)
 
+    response.headers["X-Codex-LB-Desktop-Usage"] = "scoped-v1"
     return V1UsageResponse(
         request_count=usage.request_count,
         total_tokens=usage.total_tokens,
@@ -2516,23 +2557,9 @@ async def _build_aggregate_credit_limits(session: AsyncSession, *, clock: Clock)
 
     accounts = await _load_accounts_by_id(session, account_ids)
     account_map = {account.id: account for account in accounts}
-    primary_rows = []
-    secondary_rows = []
-    monthly_rows = []
-    for account in accounts:
-        primary = primary_latest.get(account.id)
-        secondary = secondary_latest.get(account.id)
-        monthly = monthly_latest.get(account.id)
-        if monthly is not None and usage_core.monthly_usage_is_current(account.plan_type, primary, secondary, monthly):
-            monthly_rows.append(usage_history_to_window_row(monthly))
-            primary = usage_core.current_usage_with_long_window(primary, monthly)
-            secondary = usage_core.current_usage_with_long_window(secondary, monthly)
-        if primary is not None:
-            primary_rows.append(usage_history_to_window_row(primary))
-        if secondary is not None:
-            secondary_rows.append(usage_history_to_window_row(secondary))
-
-    primary_rows, secondary_rows = usage_core.normalize_weekly_only_rows(primary_rows, secondary_rows)
+    primary_rows, secondary_rows, monthly_rows = account_window_rows(
+        accounts, primary_latest, secondary_latest, monthly_latest
+    )
     limits: dict[str, V1UsageLimitResponse] = {}
 
     now_epoch = int(clock.time())

@@ -270,8 +270,11 @@ async def _seed_upstream_usage_with_statuses(*, now) -> None:
         ({"Authorization": "Bearer invalid-key"}, "Invalid API key"),
     ],
 )
-async def test_v1_usage_requires_valid_bearer_key_when_global_auth_disabled(async_client, headers, expected_message):
-    response = await async_client.get("/v1/usage", headers=headers)
+@pytest.mark.parametrize("path", ["/v1/usage", "/v1/usage/me", "/v1/usage/me/"])
+async def test_v1_usage_requires_valid_bearer_key_when_global_auth_disabled(
+    async_client, headers, expected_message, path
+):
+    response = await async_client.get(path, headers=headers)
 
     assert response.status_code == 401
     payload = response.json()
@@ -869,3 +872,303 @@ async def test_upstream_limits_follow_current_free_windows(
     response = await async_client.get("/v1/usage", headers={"Authorization": f"Bearer {plain_key}"})
     assert response.status_code == 200
     assert {limit["limit_window"] for limit in response.json()["upstream_limits"]} == expected_windows
+    desktop = await async_client.get("/v1/usage/me", headers={"Authorization": f"Bearer {plain_key}"})
+    assert desktop.json()["quota"]["remaining_percent"] == 65
+    assert desktop.json()["quota"]["limit_window"] == ("7d" if "7d" in expected_windows else "monthly")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/usage/me", "/v1/usage/me/"])
+@pytest.mark.parametrize("used", [4_000_001, 19_999_999, 20_000_000])
+async def test_native_monthly_spend_uses_only_authenticated_key(async_client, path, used):
+    key_id, key = await _create_api_key(name="desktop")
+    _, other = await _create_api_key(
+        name="different-key",
+        limits=[LimitRuleInput(limit_type="cost_usd", limit_window="monthly", max_value=99_000_000)],
+    )
+    end = utcnow().replace(microsecond=0) + timedelta(days=17)
+    async with SessionLocal() as session:
+        session.add(
+            ApiKeyLimit(
+                api_key_id=key_id,
+                limit_type=LimitType.COST_USD,
+                limit_window=LimitWindow.MONTHLY,
+                max_value=20_000_000,
+                current_value=used,
+                reset_at=end,
+            )
+        )
+        await session.commit()
+    result = await async_client.get(path, headers={"Authorization": f"Bearer {key}"})
+    assert result.status_code == 200
+    assert result.headers["cache-control"] == "no-store"
+    assert result.json() == {
+        "reached": used >= 20_000_000,
+        "usage_periods": [
+            {
+                "period": "month",
+                "period_start": naive_utc_to_epoch(end - timedelta(days=30)),
+                "period_end": naive_utc_to_epoch(end),
+                "current_usage_amount": {"amount": f"{used // 1_000_000}.{used % 1_000_000:06d}", "unit": "usd"},
+                "effective_usage_limit": {"amount": "20.000000", "unit": "usd"},
+            }
+        ],
+    }
+    second = await async_client.get(path, headers={"Authorization": f"Bearer {other}"})
+    budget = second.json()["usage_periods"][0]
+    assert budget["effective_usage_limit"]["amount"] == "99.000000"
+    assert budget["current_usage_amount"]["amount"] == "0.000000"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/usage/me", "/v1/usage/me/"])
+async def test_native_model_only_key_does_not_inherit_the_pool(async_client, path):
+    await _seed_upstream_usage(now=utcnow())
+    _, key = await _create_api_key(
+        name="unavailable",
+        limits=[LimitRuleInput("cost_usd", "monthly", 2_000_000, model_filter="gpt-5.4")],
+    )
+    result = await async_client.get(path, headers={"Authorization": f"Bearer {key}"})
+    assert result.status_code == 404
+    assert result.json()["error"]["code"] == "usage_unavailable"
+    assert result.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("used", "window", "remaining", "reached"),
+    [
+        (None, "7d", 60, False),
+        (0, "5h", 100, False),
+        (400, "5h", 60, False),
+        (595, "5h", 40.5, False),
+        (1100, "5h", 0, True),
+    ],
+)
+async def test_native_key_prefers_five_hours_before_week_and_month(async_client, used, window, remaining, reached):
+    await _seed_upstream_usage(now=utcnow())
+    key_id, key = await _create_api_key(name="mixed")
+    now = utcnow().replace(microsecond=0)
+    async with SessionLocal() as session:
+        for kind, period, cap, spent, hours in (
+            (LimitType.CREDITS, LimitWindow.FIVE_HOURS, 100 * CREDIT_SCALE, (used or 0) * CREDIT_SCALE // 10, 4),
+            (LimitType.TOTAL_TOKENS, LimitWindow.SEVEN_DAYS, 2500, 1000, 150),
+            (LimitType.COST_USD, LimitWindow.MONTHLY, 20_000_000, 19_000_000, 500),
+        ):
+            if period == LimitWindow.FIVE_HOURS and used is None:
+                continue
+            session.add(
+                ApiKeyLimit(
+                    api_key_id=key_id,
+                    limit_type=kind,
+                    limit_window=period,
+                    max_value=cap,
+                    current_value=spent,
+                    reset_at=now + timedelta(hours=hours),
+                )
+            )
+        await session.commit()
+    headers = {"Authorization": f"Bearer {key}"}
+    base = await async_client.get("/v1/usage/me", headers=headers)
+    assert base.status_code == 200
+    assert "usage_periods" not in base.json()
+    assert "display_scale" not in base.json()["quota"]
+    assert base.json()["quota"]["remaining_percent"] == remaining
+    result = await async_client.get("/v1/usage/me?display=percent", headers=headers)
+    assert result.headers["cache-control"] == "no-store"
+    data = result.json()
+    end = naive_utc_to_epoch(now + timedelta(hours=4 if window == "5h" else 150))
+    assert data["reached"] is reached
+    assert data["quota"] == {
+        "source": "api_key",
+        "limit_window": window,
+        "limit_type": "credits" if window == "5h" else "total_tokens",
+        "remaining_percent": remaining,
+        "reset_at": end,
+        "display_scale": "percent",
+    }
+    period = data["usage_periods"][0]
+    assert period["period_end"] == end
+    assert period["period_start"] == end - (18000 if window == "5h" else 604800)
+    assert float(period["current_usage_amount"]["amount"]) == 100 - remaining
+    assert period["effective_usage_limit"] == {"unit": "usd", "amount": "100.00"}
+
+
+async def _desktop_pool_key(assigned: list[str] | None, *, sections: str = "account_pool_usage") -> tuple[str, int]:
+    now = utcnow().replace(microsecond=0)
+    end = naive_utc_to_epoch(now + timedelta(days=4))
+    async with SessionLocal() as session:
+        for name, plan, status, used, reset in (
+            ("plus", "plus", AccountStatus.ACTIVE, 59, end),
+            ("pro", "pro", AccountStatus.ACTIVE, 13, end + 100),
+            ("hidden", "pro", AccountStatus.ACTIVE, 100, end - 200),
+            ("paused", "pro", AccountStatus.PAUSED, 100, end - 300),
+            ("stale", "pro", AccountStatus.ACTIVE, 100, end - 500000),
+        ):
+            session.add(
+                Account(
+                    id=name,
+                    chatgpt_account_id=name,
+                    email=f"{name}@example.com",
+                    plan_type=plan,
+                    access_token_encrypted=b"a",
+                    refresh_token_encrypted=b"b",
+                    id_token_encrypted=b"c",
+                    last_refresh=now,
+                    status=status,
+                )
+            )
+            session.add(
+                UsageHistory(
+                    account_id=name,
+                    recorded_at=now,
+                    window="secondary",
+                    used_percent=used,
+                    reset_at=reset,
+                    window_minutes=10080,
+                )
+            )
+        await session.commit()
+        service = ApiKeysService(ApiKeysRepository(session))
+        created = await service.create_key(
+            ApiKeyCreateData(name="scoped", allowed_models=None, assigned_account_ids=assigned, usage_sections=sections)
+        )
+    return created.key, end
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("assigned", "source", "left"),
+    [
+        (["plus"], "account", 41),
+        (["plus", "pro", "paused", "stale"], "pool", 81),
+        (None, "pool", 100 - (59 * 3 + 13 * 20 + 100 * 20) / 43),
+    ],
+)
+async def test_native_scoped_pool_weights_live_capacity_only(async_client, assigned, source, left):
+    key, end = await _desktop_pool_key(assigned)
+    headers = {"Authorization": f"Bearer {key}"}
+    response = await async_client.get("/v1/usage", headers=headers)
+    assert response.headers["x-codex-lb-desktop-usage"] == "scoped-v1"
+    result = await async_client.get("/v1/usage/me/?display=percent", headers=headers)
+    assert result.status_code == 200
+    data = result.json()
+    assert data["quota"]["source"] == source
+    assert data["quota"]["remaining_percent"] == pytest.approx(left)
+    assert data["quota"]["limit_window"] == "7d"
+    assert data["quota"]["reset_at"] == (end if assigned else end - 200)
+    assert float(data["usage_periods"][0]["current_usage_amount"]["amount"]) == pytest.approx(100 - left)
+    assert "@example.com" not in result.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["visibility", "global", "elapsed", "empty"])
+async def test_native_fallback_never_broadens_scope(async_client, reason):
+    key, _ = await _desktop_pool_key(
+        ["stale"] if reason == "elapsed" else ["plus"],
+        sections="upstream_limits" if reason == "visibility" else "account_pool_usage",
+    )
+    if reason == "global":
+        changed = await async_client.put("/api/settings", json={"hideUpstreamQuotaFromApiKeys": True})
+        assert changed.status_code == 200
+    if reason == "empty":
+        async with SessionLocal() as session:
+            account = await session.get(Account, "plus")
+            account.delete_requested_at = utcnow()
+            await session.commit()
+    result = await async_client.get("/v1/usage/me?display=percent", headers={"Authorization": f"Bearer {key}"})
+    assert result.status_code == 404
+    assert result.json()["error"]["code"] == "usage_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_native_pool_caps_each_contribution_and_keeps_fractional_precision(async_client):
+    key, end = await _desktop_pool_key(["plus", "pro"])
+    async with SessionLocal() as session:
+        for name, used in (("plus", 130.0), ("pro", 42.5)):
+            session.add(
+                UsageHistory(
+                    account_id=name,
+                    recorded_at=utcnow() + timedelta(seconds=2),
+                    window="secondary",
+                    used_percent=used,
+                    reset_at=end,
+                    window_minutes=10080,
+                )
+            )
+        await session.commit()
+    result = await async_client.get("/v1/usage/me?display=percent", headers={"Authorization": f"Bearer {key}"})
+    # 3:20 capacity ratio. The first account contributes 0% remaining, the second contributes 57.5%.
+    assert result.json()["quota"]["remaining_percent"] == 50
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["account_assignment_scope_enabled", "source_assignment_scope_enabled"])
+async def test_native_empty_scope_never_uses_global_accounts(async_client, scope):
+    await _seed_upstream_usage(now=utcnow())
+    key_id, key = await _create_api_key(name="no-assignments")
+    async with SessionLocal() as session:
+        row = await ApiKeysRepository(session).get_by_id(key_id)
+        setattr(row, scope, True)
+        await session.commit()
+    response = await async_client.get("/v1/usage/me?display=percent", headers={"Authorization": f"Bearer {key}"})
+    assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_native_account_selects_active_5h_over_weekly(async_client):
+    key, _ = await _desktop_pool_key(["plus"])
+    end = naive_utc_to_epoch(utcnow() + timedelta(hours=2))
+    async with SessionLocal() as session:
+        session.add(
+            UsageHistory(
+                account_id="plus",
+                recorded_at=utcnow(),
+                window="primary",
+                used_percent=19.25,
+                reset_at=end,
+                window_minutes=300,
+            )
+        )
+        await session.commit()
+    result = await async_client.get("/v1/usage/me?display=percent", headers={"Authorization": f"Bearer {key}"})
+    data = result.json()
+    assert data["quota"]["remaining_percent"] == 80.75
+    assert data["quota"]["limit_window"] == "5h"
+    assert data["usage_periods"][0]["period_end"] == end
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preferred", ["weekly", "monthly", "daily"])
+async def test_native_same_window_uses_lowest_remaining_fraction(async_client, preferred):
+    key_id, key = await _create_api_key(name="window-priority")
+    now = utcnow().replace(microsecond=0)
+    async with SessionLocal() as session:
+        for period, hours, spent in [("weekly", 150, 10), ("monthly", 600, 75), ("daily", 19, 99)]:
+            if preferred == "daily" and period != "daily" or preferred == "monthly" and period == "weekly":
+                continue
+            session.add(
+                ApiKeyLimit(
+                    api_key_id=key_id,
+                    limit_type=LimitType.TOTAL_TOKENS,
+                    limit_window=LimitWindow(period),
+                    max_value=100,
+                    current_value=spent,
+                    reset_at=now + timedelta(hours=hours),
+                )
+            )
+        session.add(
+            ApiKeyLimit(
+                api_key_id=key_id,
+                limit_type=LimitType.INPUT_TOKENS,
+                limit_window=LimitWindow(preferred),
+                max_value=200,
+                current_value=100,
+                reset_at=now + timedelta(hours=12),
+            )
+        )
+        await session.commit()
+    response = await async_client.get("/v1/usage/me", headers={"Authorization": f"Bearer {key}"})
+    quota = response.json()["quota"]
+    assert quota["limit_window"] == preferred
+    assert quota["remaining_percent"] == {"weekly": 50, "monthly": 25, "daily": 1}[preferred]

@@ -15,7 +15,7 @@ Authorization: Bearer sk-clb-...
 
 The protected proxy routes covered by this setting are:
 
-- `/v1/*` (except `/v1/usage`, which always requires a valid key)
+- `/v1/*` (both `/v1/usage` and `/v1/usage/me` always require a valid key)
 - `/backend-api/codex/*`
 - `/backend-api/transcribe`
 
@@ -26,6 +26,21 @@ Dashboard → API Keys → Create. The full key is shown **only once** at creati
 Keys can also be scoped to specific accounts, so a key draws quota only from the accounts assigned to it:
 
 ![API keys with assigned accounts](screenshots/apis-assigned-accounts.jpg)
+
+## Quota in Codex Desktop
+
+Point the custom provider's `usage_url` at `/v1/usage/me?display=percent` on the same trusted HTTPS proxy. Desktop sends the provider credential to that URL. Use `/status` in a local Codex conversation. This does not connect the ChatGPT plan menu or enable dictation.
+
+The server looks for a five-hour limit first, then seven days (including weekly), then a month. It falls back to a daily rule if none of those apply. The same order applies to account windows. Within a period, the lowest unrounded remaining fraction wins across credits, tokens and USD, then the earliest reset. The gauge represents that one period. Enforcement still covers all applicable rules. A model-specific rule cannot represent the whole key. If all rules are model-specific, the endpoint reports no reading.
+
+With no key rules, the endpoint uses only the key's permitted subscription accounts. Account pool reporting must be enabled and upstream quotas visible. Paused, deactivated, deletion-pending and reauthentication-blocked accounts do not contribute. Empty assignment scopes and keys restricted to external sources never fall back to the global pool. Each time window uses live samples with a future reset and weights percentages by the corresponding plan capacity. The displayed reset is the next contributing reset for the selected window. A partial pool reflects only measured capacity.
+
+- `GET /v1/usage` advertises `X-Codex-LB-Desktop-Usage: scoped-v1` without changing the JSON contract.
+- `GET /v1/usage/me` returns one real monthly USD period for a controlling monthly dollar budget. Otherwise it reports the source, original period, unit, remaining percentage and reset in `quota` without any monetary amounts.
+- `GET /v1/usage/me?display=percent` additionally adapts non-monthly or non-dollar quotas to the single monthly USD field accepted by Desktop. When `quota.display_scale` is `percent`, $100 represents the full allowance. The USD amount and month label are display conventions only. Use the remaining percentage and reset timestamp. Real monthly USD budgets retain real amounts. No conversion is used for billing or enforcement.
+- All reads require a valid bearer key. The Desktop endpoint returns HTTP 404 when there is no usable reading, and HTTP 401 for invalid credentials.
+
+[Quota selection](../openspec/specs/api-keys/spec.md#requirement-scoped-desktop-quota-selection) · [Desktop response](../openspec/specs/api-keys/spec.md#requirement-native-desktop-monthly-key-spend)
 
 ## View usage by period
 

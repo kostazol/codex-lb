@@ -250,6 +250,39 @@ class CodexModelsResponse(BaseModel):
     data: list[ModelListItem] = []
 
 
+class UsdAmount(BaseModel):
+    amount: str
+    unit: Literal["usd"] = "usd"
+
+    @classmethod
+    def from_micros(cls, micros: int) -> UsdAmount:
+        whole, fraction = divmod(micros, 1_000_000)
+        return cls(amount=f"{whole}.{fraction:06d}")
+
+
+class MonthlySpendPeriod(BaseModel):
+    period: Literal["month"] = "month"
+    period_start: int
+    period_end: int
+    current_usage_amount: UsdAmount
+    effective_usage_limit: UsdAmount
+
+
+class DesktopQuotaDetails(BaseModel):
+    source: Literal["api_key", "account", "pool"]
+    limit_window: str
+    limit_type: str
+    remaining_percent: float
+    reset_at: int
+    display_scale: Literal["percent"] | None = None
+
+
+class DesktopUsageResponse(BaseModel):
+    reached: bool
+    quota: DesktopQuotaDetails | None = None
+    usage_periods: tuple[MonthlySpendPeriod] | None = None
+
+
 class V1UsageLimitResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
